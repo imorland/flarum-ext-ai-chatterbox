@@ -62,6 +62,14 @@ class GenerateReplyJob extends AbstractJob
      */
     protected const CONTEXT_POSTS = 12;
 
+    /** In characters. */
+    protected const CONTEXT_POST_LENGTH = 2000;
+
+    /**
+     * For the post being answered: what it asks can be anywhere in it.
+     */
+    protected const MENTION_POST_LENGTH = 10000;
+
     /**
      * Probability of prepending a post-mention of the post being replied to, so
      * some replies read as direct, threaded responses.
@@ -266,7 +274,7 @@ class GenerateReplyJob extends AbstractJob
             ->values()
             ->all();
 
-        $context = $this->buildTranscript($posts);
+        $context = $this->buildTranscript($posts, $mentionPost);
         $participantNames = array_map(fn (User $u) => $u->display_name, $participants);
 
         // If this reply was triggered by a mention of the bot, tell the model who
@@ -658,13 +666,14 @@ class GenerateReplyJob extends AbstractJob
      *
      * @param Collection<int, Post> $posts
      */
-    protected function buildTranscript(Collection $posts): string
+    protected function buildTranscript(Collection $posts, ?Post $mentionPost = null): string
     {
         $lines = [];
 
         foreach ($posts as $post) {
             $author = $post->user->display_name ?? 'Unknown';
-            $text = trim((string) $post->content);
+            $limit = $post->id === $mentionPost?->id ? self::MENTION_POST_LENGTH : self::CONTEXT_POST_LENGTH;
+            $text = $this->shorten(trim((string) $post->content), $limit);
 
             if ($text !== '') {
                 $lines[] = "{$author}: {$text}";
@@ -672,5 +681,20 @@ class GenerateReplyJob extends AbstractJob
         }
 
         return implode("\n\n", $lines);
+    }
+
+    /**
+     * Keeps the end too, as that's often where the question is.
+     */
+    protected function shorten(string $text, int $limit): string
+    {
+        if (mb_strlen($text) <= $limit) {
+            return $text;
+        }
+
+        $gap = ' […] ';
+        $half = intdiv($limit - mb_strlen($gap), 2);
+
+        return mb_substr($text, 0, $half).$gap.mb_substr($text, -$half);
     }
 }

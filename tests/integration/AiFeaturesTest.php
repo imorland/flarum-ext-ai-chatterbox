@@ -780,4 +780,43 @@ class AiFeaturesTest extends TestCase
 
         $this->assertSame($unread, Notification::query()->find(1)->read_at === null);
     }
+
+    #[Test]
+    public function long_posts_are_shortened_for_the_model()
+    {
+        $this->turnOn(AiClient::WRITING);
+        $this->unansweredThread();
+        $posts = [];
+
+        foreach (range(2, 13) as $number) {
+            $posts[] = ['id' => $number, 'discussion_id' => 1, 'user_id' => 1, 'type' => 'comment', 'content' => '<t><p>Start '.$number.'. '.str_repeat('ü', 50000).' Which grinder, '.$number.'?</p></t>', 'number' => $number, 'created_at' => Carbon::now()->subMinutes(30 - $number)];
+        }
+
+        $this->prepareDatabase([Post::class => $posts]);
+        $this->app();
+        MemberWriter::fake(['A burr one.']);
+
+        $this->runJob(new GenerateReplyJob(10, 1, 13));
+
+        MemberWriter::assertPrompted(fn ($prompt) => mb_strlen($prompt->prompt) < 35000
+            && mb_check_encoding($prompt->prompt, 'UTF-8')
+            && collect(range(2, 13))->every(fn (int $number) => str_contains($prompt->prompt, "Start $number.") && str_contains($prompt->prompt, "Which grinder, $number?")));
+    }
+
+    #[Test]
+    public function a_question_in_the_middle_of_a_long_post_reaches_the_model()
+    {
+        $this->turnOn(AiClient::WRITING);
+        $this->unansweredThread();
+        $text = str_repeat('Beans. ', 500).'@botty, which grinder? '.str_repeat('Beans. ', 500);
+        $this->prepareDatabase([Post::class => [
+            ['id' => 2, 'discussion_id' => 1, 'user_id' => 1, 'type' => 'comment', 'content' => "<t><p>{$text}Yes?</p></t>", 'number' => 2, 'created_at' => Carbon::now()],
+        ]]);
+        $this->app();
+        MemberWriter::fake(['Yes.']);
+
+        $this->runJob(new GenerateReplyJob(10, 1, 2));
+
+        MemberWriter::assertPrompted(fn ($prompt) => str_contains($prompt->prompt, "{$text}Yes?"));
+    }
 }

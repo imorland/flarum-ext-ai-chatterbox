@@ -405,6 +405,8 @@ The non‑obvious choices and the problems they solve.
   missed then. Once the choices feature's is, they do without news, pick who replies at random, and
   leave busy threads alone (if *Be selective on active threads* is on).
   If you also cap the length of a reply, leave room: one that was cut off isn't posted, and the cap applies to personas too.
+  A reply is written from the thread's last 12 posts. Only the start and end of a long one are sent: over
+  2,000 characters, or 10,000 for the post being answered.
   flarum/ai's *Usage* tab shows what each feature used. The reply gate often ends in a no‑op, so it's frequently
   cheaper than it looks.
 - **Restart the worker** after changing code/settings the queue worker has cached.
