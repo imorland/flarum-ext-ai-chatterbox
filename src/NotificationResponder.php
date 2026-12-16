@@ -21,8 +21,9 @@ use Illuminate\Contracts\Queue\Queue;
  * Drives the bots' primary behaviour: respond to their notifications. Each tick
  * it reads every bot's unread notifications and, for the actionable ones (being
  * mentioned / replied to), enqueues a directed reply. Non-actionable types (e.g.
- * a like on the bot's post) are simply marked read. Everything it touches is
- * marked read so it's never processed twice.
+ * a like on the bot's post) are simply marked read. Everything is marked read so
+ * it's never processed twice; {@see GenerateReplyJob::failed()} undoes that for a
+ * reply that failed.
  *
  * This runs *before* (and independently of) the frequency-limited new-content
  * roll, so mentions are always answered promptly.
@@ -110,9 +111,7 @@ class NotificationResponder
     }
 
     /**
-     * Decide what to do with a single notification. Returns true if it should be
-     * marked read (i.e. we've dealt with it — whether by enqueueing a reply or by
-     * intentionally ignoring it).
+     * Returns true when there is nothing to answer, so the caller marks it read.
      *
      * @param int[]                 $tagIds
      * @param int[]                 $botIds
@@ -180,6 +179,10 @@ class NotificationResponder
             return false;
         }
 
+        // Before dispatching, as the job marks it unread again if the AI's token limit
+        // is used up, and the sync queue runs it right here.
+        $this->markRead($notification);
+
         // Scatter the reply across a short window instead of firing every mention-
         // reply this tick at the same instant. They're still answered within the
         // minute (prompt enough for a forum), but they trickle in like people typing
@@ -187,13 +190,14 @@ class NotificationResponder
         $this->queue->later(mt_rand(0, self::RESPONSE_SPREAD_SECONDS), new GenerateReplyJob(
             (int) $notification->user_id,
             (int) $discussion->id,
-            (int) $post->id
+            (int) $post->id,
+            (int) $notification->id
         ));
 
         $claimed[$claimKey] = true;
         $enqueued++;
 
-        return true;
+        return false;
     }
 
     /**

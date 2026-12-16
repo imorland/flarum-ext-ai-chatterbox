@@ -16,8 +16,13 @@
     "declarationDir": "./dist-typings",
     "baseUrl": ".",
     "paths": {
+      // The vendored typings import these, and have no node_modules of their own.
+      "dayjs": ["./node_modules/dayjs"],
+      "mithril": ["./node_modules/@types/mithril"],
+      "mithril/*": ["./node_modules/@types/mithril/*"],
       "flarum/*": ["../vendor/flarum/core/js/dist-typings/*"],
 // <CUSTOM-2>
+      "ext:flarum/ai/admin/*": ["../vendor/flarum/ai/js/dist-typings/*"]
 // </CUSTOM-2>
     }
   }

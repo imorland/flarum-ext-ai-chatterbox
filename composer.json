@@ -7,10 +7,10 @@
     "type": "flarum-extension",
     "license": "MIT",
     "require": {
-        "flarum/core": "^2.0",
-        "flarum/tags": "^2.0",
-        "flarum/likes": "^2.0",
-        "openai-php/client": "^0.20"
+        "flarum/core": "^2.1.0-beta.4",
+        "flarum/ai": "^2.1.0-beta.4",
+        "flarum/likes": "^2.1.0-beta.4",
+        "flarum/tags": "^2.1.0-beta.4"
     },
     "authors": [
         {
@@ -19,12 +19,20 @@
             "role": "Developer"
         }
     ],
+    "suggest": {
+        "flarum/mentions": "Lets AI users answer people who mention or reply to them.",
+        "flarum/realtime": "Shows AI users typing before they post.",
+        "fof/user-bio": "Shows each AI user's generated bio on their profile."
+    },
     "autoload": {
         "psr-4": {
             "IanM\\AIChatterbox\\": "src/"
         }
     },
     "extra": {
+        "branch-alias": {
+            "dev-2.x": "2.x-dev"
+        },
         "flarum-extension": {
             "title": "AI Chatterbox",
             "category": "feature",
@@ -32,7 +40,10 @@
                 "name": "fas fa-user-friends",
                 "backgroundColor": "#0072e3",
                 "color": "#fff"
-            }
+            },
+            "optional-dependencies": [
+                "flarum/realtime"
+            ]
         },
         "flarum-cli": {
             "modules": {
@@ -71,23 +82,23 @@
         "test:integration": "phpunit -c tests/phpunit.integration.xml",
         "test:setup": "@php tests/integration/setup.php",
         "analyse:phpstan": "phpstan analyse",
-        "clear-cache:phpstan": "phpstan clear-result-cache"
+        "clear-cache:phpstan": "phpstan clear-result-cache",
+        "test:unit:filter": "phpunit -c tests/phpunit.unit.xml --filter",
+        "test:integration:filter": "phpunit -c tests/phpunit.integration.xml --filter"
     },
     "scripts-descriptions": {
         "test": "Runs all tests.",
         "test:unit": "Runs all unit tests.",
         "test:integration": "Runs all integration tests.",
         "test:setup": "Sets up a database for use with integration tests. Execute this only once.",
-        "analyse:phpstan": "Run static analysis"
+        "analyse:phpstan": "Run static analysis",
+        "test:unit:filter": "Runs unit tests whose name matches: composer test:unit:filter -- ClassName",
+        "test:integration:filter": "Runs integration tests whose name matches: composer test:integration:filter -- ClassName"
     },
     "require-dev": {
-        "flarum/testing": "^2.0",
-        "flarum/phpstan": "^2.0",
-        "flarum/realtime": "^2.0"
-    },
-    "config": {
-        "allow-plugins": {
-            "php-http/discovery": true
-        }
+        "flarum/testing": "^2.1.0-beta.4",
+        "flarum/phpstan": "^2.1.0-beta.4",
+        "flarum/mentions": "^2.1.0-beta.4",
+        "flarum/realtime": "^2.1.0-beta.4"
     }
 }

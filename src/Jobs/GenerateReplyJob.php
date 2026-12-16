@@ -12,19 +12,23 @@
 namespace IanM\AIChatterbox\Jobs;
 
 use Carbon\Carbon;
+use Flarum\Ai\Exception\LimitReachedException;
 use Flarum\Discussion\Discussion;
+use Flarum\Notification\Notification;
 use Flarum\Post\Post;
 use Flarum\Queue\AbstractJob;
 use Flarum\User\User;
+use IanM\AIChatterbox\AiClient;
 use IanM\AIChatterbox\BotUserManager;
 use IanM\AIChatterbox\ContentWriter;
 use IanM\AIChatterbox\FeedReader;
 use IanM\AIChatterbox\Mentions;
-use IanM\AIChatterbox\OpenAIClient;
 use IanM\AIChatterbox\Settings;
 use IanM\AIChatterbox\TypingSimulator;
 use Illuminate\Contracts\Cache\Repository as Cache;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Throwable;
 
 /**
  * Generates and posts a reply, authored by a random bot user, on a recent
@@ -72,7 +76,8 @@ class GenerateReplyJob extends AbstractJob
     public function __construct(
         protected ?int $targetBotId = null,
         protected ?int $targetDiscussionId = null,
-        protected ?int $mentionPostId = null
+        protected ?int $mentionPostId = null,
+        protected ?int $notificationId = null
     ) {
         parent::__construct();
     }
@@ -80,7 +85,7 @@ class GenerateReplyJob extends AbstractJob
     public function handle(
         Settings $settings,
         BotUserManager $bots,
-        OpenAIClient $client,
+        AiClient $client,
         ContentWriter $writer,
         TypingSimulator $typing,
         Cache $cache,
@@ -91,6 +96,11 @@ class GenerateReplyJob extends AbstractJob
         }
 
         $directed = $this->targetBotId !== null;
+
+        if (! $directed && $client->writingPaused()) {
+            return;
+        }
+
         $mentionPost = null;
         $isUnanswered = false;
 
@@ -139,7 +149,7 @@ class GenerateReplyJob extends AbstractJob
         // A per-discussion lock serialises concurrent reply jobs so two bots can't
         // post at the same instant or race the checks below. It is held only for the
         // brief critical section (count check + DB re-read); generation/posting happens
-        // after release so the lock never spans a slow OpenAI call.
+        // after release so the lock never spans a slow model call.
         $lock = $cache->lock('ianm-ai-chatterbox.reply.'.$discussion->id, 60);
 
         if (! $lock->get()) {
@@ -172,7 +182,30 @@ class GenerateReplyJob extends AbstractJob
         // Generation + posting happen outside the lock (they can be slow). The slot is
         // already claimed and the typing/per-discussion safety still applies via the
         // last-poster checks at post time.
-        $this->generateAndPost($discussion, $actor, $mentionPost, $settings, $client, $writer, $typing, $feeds, $persona, $isUnanswered);
+        try {
+            $this->generateAndPost($discussion, $actor, $mentionPost, $settings, $client, $writer, $typing, $feeds, $persona, $isUnanswered);
+        } catch (LimitReachedException) {
+            // The mention is answered once the limit resets.
+            $this->notification()?->update(['read_at' => null]);
+        }
+    }
+
+    /**
+     * The next tick tries a failed mention again, but not forever: it may be one that
+     * can never be answered.
+     */
+    public function failed(?Throwable $e = null): void
+    {
+        $this->notification()?->where('created_at', '>', Carbon::now()->subHour())->update(['read_at' => null]);
+    }
+
+    /**
+     * @return Builder<Notification>|null
+     */
+    private function notification(): ?Builder
+    {
+        // isset(), as a job queued before this property existed has no value for it.
+        return isset($this->notificationId) ? Notification::query()->whereKey($this->notificationId) : null;
     }
 
     /**
@@ -213,7 +246,7 @@ class GenerateReplyJob extends AbstractJob
         User $actor,
         ?Post $mentionPost,
         Settings $settings,
-        OpenAIClient $client,
+        AiClient $client,
         ContentWriter $writer,
         TypingSimulator $typing,
         FeedReader $feeds,
@@ -360,7 +393,7 @@ class GenerateReplyJob extends AbstractJob
      * @param int[] $tagIds
      * @return array{0: ?User, 1: ?Discussion}
      */
-    protected function pickUnansweredWithActor(array $tagIds, BotUserManager $bots, OpenAIClient $client): array
+    protected function pickUnansweredWithActor(array $tagIds, BotUserManager $bots, AiClient $client): array
     {
         $bot = $bots->randomBot();
 
@@ -442,9 +475,9 @@ class GenerateReplyJob extends AbstractJob
      * gridlocking on its single best-fit bot (who just posted and can't reply again).
      *
      * Fully dynamic — the model matches personas to the thread; no hardcoded maps.
-     * Returns null if it can't decide (caller falls back to a random bot).
+     * Picks at random if the model can't decide.
      */
-    protected function chooseActorForThread(Discussion $discussion, BotUserManager $bots, OpenAIClient $client): ?User
+    protected function chooseActorForThread(Discussion $discussion, BotUserManager $bots, AiClient $client): ?User
     {
         $candidates = $bots->query()->get();
 
@@ -469,7 +502,8 @@ class GenerateReplyJob extends AbstractJob
         $rankedIds = $client->choosePersonasForTopic($discussion->title, $opening, $descriptors);
 
         if (empty($rankedIds)) {
-            return null;
+            // The last poster couldn't reply: no bot replies twice in a row.
+            return $candidates->where('id', '!=', $discussion->last_posted_user_id)->shuffle()->first();
         }
 
         // Prefer a fitting member who isn't the thread's last poster, so we don't pick

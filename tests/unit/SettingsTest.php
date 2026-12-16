@@ -12,6 +12,7 @@
 namespace IanM\AIChatterbox\Tests\unit;
 
 use Carbon\Carbon;
+use Flarum\Ai\Ai;
 use Flarum\Settings\SettingsRepositoryInterface;
 use IanM\AIChatterbox\Settings;
 use PHPUnit\Framework\TestCase;
@@ -20,7 +21,7 @@ class SettingsTest extends TestCase
 {
     protected function make(array $values): Settings
     {
-        return new Settings(new ArrayRepository($values));
+        return new Settings(new ArrayRepository($values), $this->createStub(Ai::class));
     }
 
     public function test_news_share_defaults_to_a_news_minority(): void
@@ -116,23 +117,6 @@ class SettingsTest extends TestCase
     {
         $this->assertSame([], $this->make([])->enabledTags());
         $this->assertSame([], $this->make(['ianm-ai-chatterbox.enabled_tags' => 'not json'])->enabledTags());
-    }
-
-    public function test_is_operable_requires_enabled_key_users_and_tags(): void
-    {
-        $base = [
-            'ianm-ai-chatterbox.enabled' => true,
-            'ianm-ai-chatterbox.api_key' => 'sk-test',
-            'ianm-ai-chatterbox.user_count' => 2,
-            'ianm-ai-chatterbox.enabled_tags' => '[1]',
-        ];
-
-        $this->assertTrue($this->make($base)->isOperable());
-
-        $this->assertFalse($this->make(['ianm-ai-chatterbox.enabled' => false] + $base)->isOperable());
-        $this->assertFalse($this->make(['ianm-ai-chatterbox.api_key' => ''] + $base)->isOperable());
-        $this->assertFalse($this->make(['ianm-ai-chatterbox.user_count' => 0] + $base)->isOperable());
-        $this->assertFalse($this->make(['ianm-ai-chatterbox.enabled_tags' => '[]'] + $base)->isOperable());
     }
 }
 

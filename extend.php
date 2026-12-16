@@ -11,6 +11,7 @@
 
 namespace IanM\AIChatterbox;
 
+use Flarum\Ai\Extend\Ai;
 use Flarum\Extend;
 
 return [
@@ -25,7 +26,7 @@ return [
 
     (new Extend\Settings())
         ->default('ianm-ai-chatterbox.enabled', false)
-        ->default('ianm-ai-chatterbox.model', 'gpt-4o-mini')
+        ->default('ianm-ai-chatterbox.enabled_tags', '[]')
         ->default('ianm-ai-chatterbox.prompt', Settings::DEFAULT_PROMPT)
         ->default('ianm-ai-chatterbox.user_count', 3)
         ->default('ianm-ai-chatterbox.frequency', 4)
@@ -46,6 +47,18 @@ return [
         ->default('ianm-ai-chatterbox.conversation_max_depth', 6)
         ->default('ianm-ai-chatterbox.max_replies_per_thread', 2)
         ->default('ianm-ai-chatterbox.busy_thread_gate', true),
+
+    (new Ai())
+        ->systemFeature(
+            AiClient::WRITING,
+            'ianm-ai-chatterbox.admin.ai.writing_label',
+            'ianm-ai-chatterbox.admin.ai.writing_description'
+        )
+        ->systemFeature(
+            AiClient::DECISIONS,
+            'ianm-ai-chatterbox.admin.ai.decisions_label',
+            'ianm-ai-chatterbox.admin.ai.decisions_description'
+        ),
 
     (new Extend\Console())
         ->command(Console\TickCommand::class)
