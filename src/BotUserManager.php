@@ -12,6 +12,7 @@
 namespace IanM\AIChatterbox;
 
 use Carbon\Carbon;
+use Flarum\Ai\Exception\LimitReachedException;
 use Flarum\Group\Group;
 use Flarum\Group\Permission;
 use Flarum\Http\DeveloperAccessToken;
@@ -20,7 +21,10 @@ use Flarum\Tags\Tag;
 use Flarum\User\User;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
+use Psr\Log\LoggerInterface;
+use Throwable;
 
 /**
  * Owns the lifecycle of the AI "bot" user accounts: a dedicated group to hold
@@ -47,6 +51,10 @@ class BotUserManager
      * persona churn so adding a new tag converges over a few ticks, not in one burst.
      */
     protected const MAX_RECOVER_PER_TICK = 2;
+
+    protected const PERSONA_RETRY_KEY = 'ianm-ai-chatterbox.persona-retry';
+
+    protected const PERSONA_RETRY_SECONDS = 3600;
 
     /**
      * Global permissions the bot group needs so the JSON:API lets it post.
@@ -95,8 +103,9 @@ class BotUserManager
     public function __construct(
         protected Settings $settings,
         protected SettingsRepositoryInterface $rawSettings,
-        protected OpenAIClient $client,
-        protected Cache $cache
+        protected AiClient $client,
+        protected Cache $cache,
+        protected LoggerInterface $log
     ) {
     }
 
@@ -114,138 +123,188 @@ class BotUserManager
         $this->grantPermissions($group);
         $this->grantTagPermissions($group);
 
-        $this->createMissingBots($group);
-
-        // Give any pre-existing bots that predate personalities a persona too, so the
-        // whole cast is personalised rather than a mix of named members and AI_User_N.
-        $this->backfillPersonas();
-
-        // Self-heal coverage: if a tag was enabled after the cast was built, no bot
-        // will be interested in it, so its threads go unanswered. Re-persona a few
-        // bots each tick to fill any gap, so new tags get covered within a few ticks.
-        $this->healTagCoverage();
-    }
-
-    /**
-     * Create bot accounts up to the configured user_count.
-     *
-     * Guarded so it never overshoots the target: creating each bot makes a (slow)
-     * persona-generation API call, so the whole loop can outlive a single scheduler
-     * tick — and the scheduler's withoutOverlapping mutex can expire mid-run, letting
-     * the next tick start a second creation pass from a stale count and double-create.
-     * A dedicated lock ensures only one creation pass runs at a time, and the live
-     * count is re-checked each iteration so creation stops the instant the target is
-     * reached (by this pass or any other).
-     */
-    protected function createMissingBots(Group $group): void
-    {
-        $target = $this->settings->userCount();
-
-        if ($this->query()->count() >= $target) {
-            return;
-        }
-
-        // Non-blocking: if another pass holds the lock, skip — it's already creating.
-        $lock = $this->cache->lock('ianm-ai-chatterbox.create-bots', 600);
+        // Personas are written while this waits, which can outlast the minute between ticks.
+        $lock = $this->cache->lock('ianm-ai-chatterbox.personas', 600);
 
         if (! $lock->get()) {
             return;
         }
 
         try {
-            // Re-read the live count each iteration so we never create past the target,
-            // even if accounts appear concurrently.
-            while (($existing = $this->query()->count()) < $target) {
-                $this->createBot($existing + 1, $group);
-            }
+            $this->createMissingBots($group);
+            $this->backfillPersonas();
+            $this->healTagCoverage();
         } finally {
             $lock->release();
         }
     }
 
     /**
-     * Ensure every enabled tag has at least MIN_COVER_PER_TAG bots interested in it.
-     * For any uncovered tag (e.g. one enabled after the cast was built), re-persona a
-     * throttled number of existing bots to cover it — picking bots that aren't the
-     * sole coverer of some other tag, so healing one gap doesn't open another.
+     * Create bot accounts up to the configured user_count, each with its persona.
+     */
+    protected function createMissingBots(Group $group): void
+    {
+        $target = $this->settings->userCount();
+        $count = $this->query()->count();
+
+        if ($count >= $target || ! $this->canDesignPersonas()) {
+            return;
+        }
+
+        $tags = $this->personaTags();
+
+        while ($count < $target) {
+            $persona = $this->designPersona($tags->isEmpty() ? null : $tags[$count % $tags->count()]);
+
+            if ($persona === null) {
+                return;
+            }
+
+            $this->createBot(++$count, $group, $persona);
+        }
+    }
+
+    /**
+     * Aim for MIN_COVER_PER_TAG bots interested in every tag. For a tag short of that
+     * (e.g. one enabled after the cast was built), a throttled number of existing bots
+     * get a new persona that covers it.
      */
     protected function healTagCoverage(): void
     {
-        if ($this->settings->apiKey() === '') {
+        if (! $this->canDesignPersonas()) {
             return;
         }
 
-        $bots = $this->query()->whereNotNull('ai_persona')->get();
+        $bots = $this->query()->whereNotNull('ai_persona')->get()->keyBy('id');
+        $tags = $this->personaTags();
 
-        if ($bots->isEmpty()) {
-            return;
-        }
-
-        // Map each enabled tag -> the bots whose interests already cover it.
-        $tags = Tag::query()->whereIn('id', $this->settings->enabledTags())->get();
-
-        // coverers[tagId] = list of bot ids interested in that tag
+        // Tag id => ids of the bots that cover it.
         $coverers = [];
         foreach ($tags as $tag) {
-            $tagWords = $this->keywords($tag->name.' '.(string) $tag->description);
-            $coverers[(int) $tag->id] = [];
-
-            foreach ($bots as $bot) {
-                $persona = $this->personaFor($bot);
-                $interestWords = $this->keywords(($persona['interests'] ?? '').' '.($persona['bio'] ?? ''));
-
-                if (! empty(array_intersect($tagWords, $interestWords))) {
-                    $coverers[(int) $tag->id][] = (int) $bot->id;
-                }
-            }
-        }
-
-        // Bots that are the ONLY coverer of some tag — don't repurpose these, or we
-        // just move the gap around.
-        $soleCoverers = [];
-        foreach ($coverers as $botIds) {
-            if (count($botIds) === 1) {
-                $soleCoverers[$botIds[0]] = true;
-            }
+            $coverers[$tag->id] = $bots->filter(fn (User $bot) => $this->covers($bot, $tag))->keys()->all();
         }
 
         $recovered = 0;
 
         foreach ($tags as $tag) {
-            if ($recovered >= self::MAX_RECOVER_PER_TICK) {
-                break;
-            }
+            while ($recovered < self::MAX_RECOVER_PER_TICK && count($coverers[$tag->id]) < self::MIN_COVER_PER_TAG) {
+                $have = count($coverers[$tag->id]);
 
-            $have = count($coverers[(int) $tag->id]);
+                // A bot only moves if each tag it leaves stays at least as well covered as
+                // this one becomes. Otherwise, with too few bots to go round, they would be
+                // passed back and forth between tags forever.
+                $bot = $bots->reject(function (User $bot) use ($coverers, $have) {
+                    foreach ($coverers as $ids) {
+                        if (in_array($bot->id, $ids, true) && count($ids) < $have + 2) {
+                            return true;
+                        }
+                    }
 
-            if ($have >= self::MIN_COVER_PER_TAG) {
-                continue; // already covered
-            }
+                    return false;
+                })->shuffle()->first();
 
-            // Candidates to repurpose: bots not already interested in this tag and not
-            // the sole coverer of another tag.
-            $candidates = $bots->filter(function (User $b) use ($coverers, $tag, $soleCoverers) {
-                $id = (int) $b->id;
-
-                return ! in_array($id, $coverers[(int) $tag->id], true) && ! isset($soleCoverers[$id]);
-            })->shuffle();
-
-            foreach ($candidates as $bot) {
-                if ($recovered >= self::MAX_RECOVER_PER_TICK || $have >= self::MIN_COVER_PER_TAG) {
+                if ($bot === null) {
                     break;
                 }
 
-                $topic = trim((string) $tag->description) !== ''
-                    ? "{$tag->name} ({$tag->description})"
-                    : (string) $tag->name;
+                $persona = $this->designPersona($tag);
 
-                $persona = $this->client->generatePersona($this->tagSummaries(), $this->existingPersonaDescriptors(), $topic);
+                if ($persona === null) {
+                    return;
+                }
+
                 $this->applyPersona($bot, $persona);
 
-                $have++;
+                foreach ($tags as $other) {
+                    $coverers[$other->id] = array_values(array_diff($coverers[$other->id], [$bot->id]));
+
+                    if ($this->covers($bot, $other)) {
+                        $coverers[$other->id][] = $bot->id;
+                    }
+                }
+
                 $recovered++;
             }
         }
+    }
+
+    /**
+     * Whether a bot's persona was written for a tag, or happens to share a keyword
+     * with it. Keywords alone can't tell: a tag called "General" has none.
+     */
+    protected function covers(User $bot, Tag $tag): bool
+    {
+        $persona = $this->personaFor($bot) ?? [];
+
+        return (int) ($persona['covers'] ?? 0) === (int) $tag->id
+            || array_intersect(
+                $this->keywords($tag->name.' '.$tag->description),
+                $this->keywords(($persona['interests'] ?? '').' '.($persona['bio'] ?? ''))
+            ) !== [];
+    }
+
+    /**
+     * False for a while after the model gave an unusable persona, as each tick would
+     * otherwise pay for another.
+     */
+    protected function canDesignPersonas(): bool
+    {
+        return $this->client->canWrite() && ! $this->cache->has(self::PERSONA_RETRY_KEY);
+    }
+
+    /**
+     * @return array<string, string>|null Null when the model gave nothing usable.
+     *
+     * @throws LimitReachedException
+     */
+    protected function designPersona(?Tag $tag): ?array
+    {
+        try {
+            $persona = $this->client->generatePersona(
+                $this->personaTags()->map(fn (Tag $tag) => $this->describe($tag))->all(),
+                $this->existingPersonaDescriptors(),
+                $tag === null ? '' : $this->describe($tag)
+            );
+        } catch (LimitReachedException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            $this->log->error('[ai-chatterbox] Writing a persona failed: '.$e->getMessage(), ['exception' => $e]);
+            $persona = [];
+        }
+
+        if (! $this->personaIsUsable($persona)) {
+            $this->cache->put(self::PERSONA_RETRY_KEY, true, self::PERSONA_RETRY_SECONDS);
+
+            return null;
+        }
+
+        return $tag === null ? $persona : $persona + ['covers' => (string) $tag->id];
+    }
+
+    protected function describe(Tag $tag): string
+    {
+        $description = trim((string) $tag->description);
+
+        return $description !== '' ? "{$tag->name} ({$description})" : $tag->name;
+    }
+
+    /**
+     * The enabled tags personas are written from. Everyone can read a member's bio, so
+     * tags that not everyone can see are left out (seeing one takes permission for its
+     * parent too).
+     *
+     * @return Collection<int, Tag>
+     */
+    protected function personaTags(): Collection
+    {
+        return Tag::query()
+            ->with('parent')
+            ->whereIn('id', $this->settings->enabledTags())
+            ->where('is_restricted', false)
+            ->orderBy('id')
+            ->get()
+            ->reject(fn (Tag $tag) => (bool) $tag->parent?->is_restricted)
+            ->values();
     }
 
     /**
@@ -271,58 +330,30 @@ class BotUserManager
     }
 
     /**
-     * Generate and apply a persona to every bot that doesn't have one yet. Runs each
-     * missing bot through persona generation; skips silently if the API isn't
-     * configured (the bots keep their current identity until it is).
+     * Give every bot without a persona one, such as those made by earlier versions.
      */
     protected function backfillPersonas(): void
     {
-        if ($this->settings->apiKey() === '') {
+        if (! $this->canDesignPersonas()) {
             return;
         }
 
         $missing = $this->query()->whereNull('ai_persona')->get();
-
-        // Topics the cast should collectively cover (the enabled tags). We assign each
-        // new persona one to be genuinely into, rotating so coverage stays even — this
-        // guarantees every section has members who'll start and answer its threads,
-        // while individuals stay distinct and rounded.
-        $coverTopics = $this->coverageTopics();
         $cursor = $this->query()->whereNotNull('ai_persona')->count();
+        $tags = $this->personaTags();
 
         foreach ($missing as $bot) {
-            $topic = empty($coverTopics) ? '' : $coverTopics[$cursor % count($coverTopics)];
-            $cursor++;
+            // Rotating through the tags covers every section evenly.
+            $tag = $tags->isEmpty() ? null : $tags[$cursor++ % $tags->count()];
 
-            // Rebuild the descriptor list each iteration so each new persona is varied
-            // against the ones just generated this run, not only pre-existing ones.
-            $persona = $this->client->generatePersona($this->tagSummaries(), $this->existingPersonaDescriptors(), $topic);
+            $persona = $this->designPersona($tag);
+
+            if ($persona === null) {
+                return;
+            }
+
             $this->applyPersona($bot, $persona);
         }
-    }
-
-    /**
-     * The topics the persona cast should collectively cover, derived from the enabled
-     * tags' names + descriptions. Fully dynamic — whatever tags the forum has.
-     *
-     * @return string[]
-     */
-    protected function coverageTopics(): array
-    {
-        $tagIds = $this->settings->enabledTags();
-
-        if (empty($tagIds)) {
-            return [];
-        }
-
-        return Tag::query()->whereIn('id', $tagIds)->get()
-            ->map(function (Tag $t) {
-                $desc = trim((string) $t->description);
-
-                return $desc !== '' ? "{$t->name} ({$desc})" : (string) $t->name;
-            })
-            ->values()
-            ->all();
     }
 
     /**
@@ -439,19 +470,11 @@ class BotUserManager
         return $id ? (int) $id : null;
     }
 
-    protected function createBot(int $index, Group $group): User
+    /**
+     * @param array<string, string> $persona
+     */
+    protected function createBot(int $index, Group $group, array $persona): User
     {
-        // Generate a persona first (when the API is configured) so the account can be
-        // created directly with its real display name; fall back to AI_User_N otherwise.
-        // Seed it to cover one forum topic (rotating by index) so the cast collectively
-        // covers every section.
-        $coverTopics = $this->coverageTopics();
-        $coverTopic = empty($coverTopics) ? '' : $coverTopics[($index - 1) % count($coverTopics)];
-
-        $persona = $this->settings->apiKey() !== ''
-            ? $this->client->generatePersona($this->tagSummaries(), $this->existingPersonaDescriptors(), $coverTopic)
-            : null;
-
         $username = $this->resolveUsername($persona['display_name'] ?? '', $index);
 
         $user = new User();
@@ -468,9 +491,7 @@ class BotUserManager
         // real authenticated identity (usable for direct API calls if needed).
         DeveloperAccessToken::generate($user->id);
 
-        if ($persona !== null) {
-            $this->applyPersona($user, $persona);
-        }
+        $this->applyPersona($user, $persona);
 
         return $user;
     }
@@ -499,18 +520,10 @@ class BotUserManager
      * the member reads as a real person. Portable: a forum without fof/user-bio (no
      * `bio` column) simply skips the bio.
      *
-     * Returns false (persisting nothing) when the persona is unusable — e.g. an empty
-     * generation result. Leaving ai_persona null means the bot is retried on a later
-     * tick rather than getting stuck with a half-applied/placeholder identity.
-     *
      * @param array<string, string> $persona
      */
-    protected function applyPersona(User $user, array $persona): bool
+    protected function applyPersona(User $user, array $persona): void
     {
-        if (! $this->personaIsUsable($persona)) {
-            return false;
-        }
-
         $user->setAttribute('ai_persona', json_encode($persona));
 
         // Display name: prefer a unique username derived from the persona. We only
@@ -526,8 +539,6 @@ class BotUserManager
         }
 
         $user->save();
-
-        return true;
     }
 
     /**
@@ -541,29 +552,6 @@ class BotUserManager
     {
         return trim($persona['display_name'] ?? '') !== ''
             && trim($persona['interests'] ?? '') !== '';
-    }
-
-    /**
-     * "Name — description" lines for the enabled tags, to seed personas toward what
-     * the forum actually discusses.
-     *
-     * @return string[]
-     */
-    protected function tagSummaries(): array
-    {
-        $tagIds = $this->settings->enabledTags();
-
-        if (empty($tagIds)) {
-            return [];
-        }
-
-        return Tag::query()->whereIn('id', $tagIds)->get()
-            ->map(function (Tag $t) {
-                $desc = trim((string) $t->description);
-
-                return $desc !== '' ? "{$t->name} — {$desc}" : $t->name;
-            })
-            ->all();
     }
 
     /**

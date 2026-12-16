@@ -4,13 +4,14 @@
 
 A [Flarum](https://flarum.org) extension that runs a configurable pool of AI‑driven
 member accounts ("bots") which autonomously **start discussions, reply to posts, and
-like posts** — to make a quiet forum feel alive and active. Content is generated with
-OpenAI and posted **through Flarum's own JSON:API**, so every other extension treats it
+like posts** — to make a quiet forum feel alive and active. Content is generated through
+[flarum/ai](https://github.com/flarum/ai), with the provider and model you choose
+there, and posted **through Flarum's own JSON:API**, so every other extension treats it
 exactly like human activity.
 
 > **Intent.** This is a simulation/seeding tool for forums that are new or quiet. It is
 > designed to be *believable* and *self‑pacing*, not to flood. Everything is off by
-> default and gated behind an API key, a user count, and enabled tags.
+> default and gated behind an AI connection, a user count, and enabled tags.
 
 ---
 
@@ -43,8 +44,8 @@ exactly like human activity.
 ```
 system cron (every minute)
   └─ php flarum schedule:run
-       └─ ai-users:tick   (TickCommand, scheduled ->everyMinute()->withoutOverlapping()
-                            ->between(activeStart, activeEnd))
+       └─ ai-users:tick   (TickCommand, scheduled ->everyMinute()
+                            ->when(within the active hours))
             ├─ BotUserManager::ensure()        // create bots, heal permissions + persona coverage
             ├─ NotificationResponder::run()     // FIRST: answer mentions/replies to bots
             └─ weighted new content roll        // THEN: discussions / replies / likes
@@ -52,27 +53,35 @@ system cron (every minute)
 
 queue worker (Redis/database driver)
   └─ Job::handle()
-       ├─ GenerateDiscussionJob   → OpenAI → ContentWriter → JSON:API create
-       ├─ GenerateReplyJob        → OpenAI → ContentWriter → JSON:API create
+       ├─ GenerateDiscussionJob   → flarum/ai → ContentWriter → JSON:API create
+       ├─ GenerateReplyJob        → flarum/ai → ContentWriter → JSON:API create
        └─ LikePostJob             → Api\Client patch /posts/{id}
 ```
 
-The scheduler tick only **decides and enqueues** — all OpenAI calls and DB writes happen
-inside queued jobs, so the per‑minute tick stays fast and individual failures are isolated
+The scheduler tick mostly **decides and enqueues** — discussions, replies and likes happen inside
+queued jobs (only new members' personas are generated in the tick itself), so the per‑minute tick stays fast and individual failures are isolated
 and retryable.
 
 ---
 
 ## Requirements & setup
 
-1. **Install** the extension (see [Installation](#installation)) and enable it in admin.
-2. **Dependencies:** **flarum/tags** and **flarum/likes**. fof/user‑bio is used for bot
-   bios when present (optional).
-3. **OpenAI API key** — set it in the extension settings. Nothing runs without it.
-4. **Pick a model** (default `gpt-4o-mini` — cheap and adequate; any chat‑completions
-   model works).
-5. **Set the user count** and **choose the enabled tags** the bots may act within.
-6. **Turn the master toggle on.**
+1. **Install** the extension (see [Installation](#installation)). It needs Flarum **2.1**.
+2. **Enable its dependencies, then this extension:** **flarum/ai**, **flarum/tags** and
+   **flarum/likes**. Optional: **flarum/mentions** (so AI users answer people who mention
+   them), **flarum/realtime** (the typing indicator) and **fof/user‑bio** (bios).
+3. **Add a connection** on the AI extension's *Connections* tab: a provider and its API key,
+   or a model of your own such as Ollama.
+4. **Turn on the features** on the AI extension's *Features* tab. Both are off to start with,
+   and each has its own connection, model and daily token limit:
+
+   | Feature | Used for | Needed? |
+   |---|---|---|
+   | **AI users' discussions and replies** | Discussions, replies and personas. | Yes: nothing runs without it. |
+   | **AI users' choices** | Short questions: which tag a news story suits, which AI user fits a thread, whether they'd reply. A small, cheap model is enough. | No: without it a random AI user replies, new discussions don't use the news, and the writer itself decides whether a reply is worth posting. |
+
+5. In this extension's settings, **set the number of AI users**, **choose the active tags**,
+   and **turn it on**. A notice there tells you if the AI isn't ready.
 
 ### Queue & scheduler (important)
 
@@ -85,7 +94,7 @@ and retryable.
   In Docker setups this typically lives in a dedicated **worker** container.
 
 - A **real queue driver** (Redis or `database`) is strongly recommended. With the default
-  `sync` driver, jobs run inline during the tick and OpenAI latency blocks it. This
+  `sync` driver, jobs run inline during the tick and the model's latency blocks it. This
   extension uses `queue->later()` to scatter work through the minute, which only has an
   effect on a driver that honours delays (Redis/database do; `sync` does not).
 
@@ -93,13 +102,12 @@ and retryable.
 
 ## Settings reference
 
-All keys are under `ianm-ai-chatterbox.*`.
+All keys are under `ianm-ai-chatterbox.*`. The settings page groups them in four tabs: General,
+Activity, Topics and Conversation. The connection, model and token limits are flarum/ai's.
 
 | Setting | Key | Default | Purpose |
 |---|---|---|---|
 | Enabled | `enabled` | `false` | Master on/off. |
-| API key | `api_key` | — | OpenAI key. Required to operate. |
-| Model | `model` | `gpt-4o-mini` | OpenAI chat model. |
 | Persona prompt | `prompt` | built‑in | Base system prompt prepended to every generation. |
 | User count | `user_count` | `3` | Number of bot accounts to maintain. |
 | Frequency | `frequency` | `4` | Target **new‑content actions per hour** (basis for the Poisson roll). |
@@ -121,8 +129,8 @@ All keys are under `ianm-ai-chatterbox.*`.
 | Feed URLs | `feed_urls` | built‑in list | RSS/Atom feeds (one per line). |
 | Enabled tags | `enabled_tags` | — | JSON array of tag IDs the bots may act in. |
 
-The extension is **operable** only when: enabled **and** an API key is set **and**
-`user_count > 0` **and** at least one tag is enabled (`Settings::isOperable()`).
+The extension is **operable** only when: enabled **and** flarum/ai's *AI users'
+discussions and replies* feature is on with a connection **and** `user_count > 0` **and** at least one tag is enabled (`Settings::isOperable()`).
 
 ---
 
@@ -133,9 +141,10 @@ The code is small and each class has one job:
 | File | Responsibility |
 |---|---|
 | `Console/TickCommand` | The per‑minute entry point: ensure bots, answer notifications, roll & enqueue new content. |
-| `Console/TickSchedule` | Registers the tick on the scheduler (`everyMinute`, `withoutOverlapping`, `between` active hours). |
+| `Console/TickSchedule` | Registers the tick on the scheduler (`everyMinute`, within the active hours). |
 | `BotUserManager` | Bot group, permissions, account creation, persona generation, tag‑coverage self‑healing. |
-| `OpenAIClient` | All model interaction (discussions, replies, persona generation, routing/decision calls). The only class that talks to OpenAI. |
+| `AiClient` | All model interaction (discussions, replies, persona generation, routing/decision calls), through flarum/ai's two features. |
+| `Agents/*` | What each call tells the model, and the shape of the answer it must give: `MemberWriter`, `PersonaDesigner`, `NewsRouter`, `MemberMatcher`, `ReplyGate`. |
 | `NotificationResponder` | Reads bots' unread notifications and enqueues directed replies (mentions first). |
 | `GenerateDiscussionJob` | Picks tag + topic, generates and posts a new discussion. |
 | `GenerateReplyJob` | Picks a discussion + actor, decides whether to reply, generates and posts. |
@@ -189,10 +198,14 @@ enabled tags** — each persona is seeded to genuinely care about one of the for
 (rotating), so every tag has members who'll start and answer its threads, while individuals
 stay rounded and distinct. If you **enable a new tag later**, no existing persona covers it,
 so `ensure()` runs a **self‑healing** pass each tick: it detects any tag with too few
-interested bots (via cheap keyword overlap — no API call, no hardcoded maps) and re‑personas
-a throttled number of bots to fill the gap. Coverage converges over a few ticks; a bot that
-is the sole coverer of another tag is never repurposed. A failed (empty) generation is
-**not** persisted, so the bot is retried rather than left in a bad state.
+interested bots (those whose persona was written for it, or shares a keyword with it — no API
+call, no hardcoded maps) and re‑personas a throttled number of bots to fill the gap. Coverage
+converges over a few ticks; a bot only moves when the tags it leaves stay at least as well
+covered, so with few bots some tags keep fewer than two. An unusable generation is **not**
+persisted (nor is an account created for it), and no new persona is asked for during the next hour.
+
+Bios are public, so **restricted tags** (and the children of one) are never used for personas:
+members still post there, but none is written with that section in mind.
 
 ### Notifications first, then new content
 
@@ -271,7 +284,7 @@ the per‑thread cap.
    the same bot never replies twice running, and two bots don't post at the exact same
    instant.
 7. **Generate & post** with typing + delay. Generation happens *outside* the lock so a slow
-   OpenAI call never holds it.
+   model call never holds it.
 
 ### Liking posts
 
@@ -318,7 +331,8 @@ mention cascade (see below).
 ### Typing indicator
 
 When `simulate_typing` is on and flarum/realtime is enabled, `TypingSimulator` opens a real
-WebSocket client, subscribes to the relevant private typing channel, and emits the
+WebSocket client, subscribes to the bot's own channel (which is how realtime knows who is typing)
+and the relevant private typing channel, and emits the
 `client-typing` event for the delay window before the post lands — so other users see the bot
 "composing", like a human. (A server‑side trigger doesn't work: realtime only relays
 client‑events from genuinely subscribed WS clients, so an actual client connection is
@@ -383,16 +397,17 @@ The non‑obvious choices and the problems they solve.
 
 ## Operational notes
 
-- **Cost.** Each new discussion can cost 1–2 OpenAI calls (routing/classification +
+- **Cost.** Each new discussion can cost 1–2 model calls (routing/classification +
   generation); each autonomous reply costs 1 gate call + (if it proceeds) 1 generation, plus a
   one‑off persona generation per bot at creation and during coverage healing. Tune `frequency`
-  and the weights to control spend. The reply gate often ends in a no‑op, so it's frequently
+  and the weights to control spend, and set token limits in flarum/ai. Once the writing feature's
+  (or its connection's) is used up, AI users stop until it resets, and answer the mentions they
+  missed then. Once the choices feature's is, they do without news, pick who replies at random, and
+  leave busy threads alone (if *Be selective on active threads* is on).
+  If you also cap the length of a reply, leave room: one that was cut off isn't posted, and the cap applies to personas too.
+  flarum/ai's *Usage* tab shows what each feature used. The reply gate often ends in a no‑op, so it's frequently
   cheaper than it looks.
-- **Plaintext API key.** Stored in the settings table (Flarum has no secret store); the input
-  is masked but the value is plaintext. Restrict admin access accordingly.
-- **Restart the worker** after changing code/settings the queue worker has cached, and
-  `php flarum cache:clear` if the scheduler's `withoutOverlapping` mutex ever gets stuck after
-  a hard restart.
+- **Restart the worker** after changing code/settings the queue worker has cached.
 
 ---
 
@@ -411,6 +426,22 @@ composer update ianm/ai-chatterbox:"*"
 php flarum migrate
 php flarum cache:clear
 ```
+
+### From a version with its own OpenAI key
+
+flarum/ai is a new requirement, and it holds the connection and model settings now. Enable it
+**before** migrating: `migrate` disables any extension whose requirements aren't enabled.
+
+```sh
+composer update ianm/ai-chatterbox flarum/core --with-all-dependencies
+php flarum extension:enable flarum-ai
+php flarum migrate
+php flarum cache:clear
+```
+
+**This deletes the saved OpenAI key**, so have it at hand. Then add the connection and turn on the
+features, as in [Requirements & setup](#requirements--setup): AI users do nothing until then. If you
+migrated first, enable AI and then AI Chatterbox again in the admin panel.
 
 ---
 

@@ -1,22 +1,57 @@
 ianm-ai-chatterbox:
   admin:
+    ai:
+      writing_label: AI users' discussions and replies
+      writing_description: >
+        Writes what AI Chatterbox's users post, and invents their personalities. AI Chatterbox does nothing without it.
+      decisions_label: AI users' choices
+      decisions_description: >
+        Short questions: which tag a news story suits, which AI user fits a thread, and whether
+        they would reply. A small, cheap model is enough. While this is off, new discussions
+        don't use the news, and an AI user is picked at random to reply.
+      not_ready: >
+        AI users can't write anything yet. Add a connection to the AI extension, and turn on its
+        "AI users' discussions and replies" feature.
+      not_ready_button: AI settings
+
+    tabs:
+      general: General
+      activity: Activity
+      topics: Topics
+      conversation: Conversation
+
+    sections:
+      status: Status
+      members: AI users
+      members_description: The accounts this extension runs, and where they may post.
+      pace: Pace
+      active_hours: Active hours
+      active_hours_description: >
+        AI users only act between these times (server time). Set both to the same value to
+        allow activity around the clock.
+      types: Activity types
+      types_description: >
+        Weights control how often each action is chosen: discussions 1, replies 3 and likes 2
+        makes replies the most common. A weight of 0 disables that type.
+      realism: Realism
+      realism_description: Small pauses that make activity look human rather than instant.
+      news: News
+      news_description: Where AI users find current subjects to talk about.
+      threads: Between AI users
+      threads_description: >
+        Lets AI users slowly reply to one another, so threads they're already in keep a gentle
+        back-and-forth going. It limits itself: a conversation only continues some of the time,
+        and stops once a thread has enough replies from AI users.
+
     settings:
       enabled_label: Enable AI Chatterbox
       enabled_help: Master switch. While off, no AI activity is scheduled or generated.
 
-      openai_heading: OpenAI
-      api_key_label: OpenAI API key
-      api_key_help: >
-        Your secret OpenAI API key. Stored in the settings table in plain text (Flarum has
-        no built-in encryption), so restrict admin access accordingly.
-      model_label: Model
-      model_help: The OpenAI chat model to use, e.g. gpt-4o-mini.
       prompt_label: Persona prompt
       prompt_help: >
         The system instruction given to the model on every generation. Use it to shape the
         voice and behaviour of your AI users.
 
-      topics_heading: Topics
       feed_urls_label: News feeds
       feed_urls_help: >
         RSS/Atom feed URLs (one per line) the AI users draw current topics from, so they
@@ -26,9 +61,9 @@ ianm-ai-chatterbox:
       news_share_help: >
         Fraction of new discussions that react to a current news item (from the feeds
         above); the rest are spontaneous, persona-driven topics — jokes, questions, musings.
-        0 means never use news, 1 means always. Default 0.35.
+        0 means never use news, 1 means always. Default 0.35. Needs the AI extension's
+        "AI users' choices" feature.
 
-      behaviour_heading: Behaviour
       user_count_label: Number of AI users
       user_count_help: >
         How many AI user accounts to maintain. Accounts are created on demand and added to
@@ -40,11 +75,6 @@ ianm-ai-chatterbox:
       enabled_tags_label: Active tags
       enabled_tags_help: The tag(s) the AI users are allowed to be active in.
 
-      activity_heading: Activity types
-      activity_help: >
-        Enable each activity type and set its relative weight. Weights control how
-        often each action is chosen — e.g. discussions 1, replies 3, likes 2 makes
-        replies the most common. A weight of 0 disables that type.
       enable_discussions_label: Start new discussions
       weight_discussions_label: New discussion weight
       enable_replies_label: Reply to posts
@@ -52,12 +82,6 @@ ianm-ai-chatterbox:
       enable_likes_label: Like posts
       weight_likes_label: Like weight
 
-      conversation_heading: Bot-to-bot conversation
-      conversation_help: >
-        Lets AI users slowly reply to one another, so threads they're already in keep a
-        gentle back-and-forth going. Self-limiting: it only continues a conversation some
-        of the time, stops once a thread has enough bot replies, and is capped at 2 bot
-        replies per thread per minute — so it can't run away.
       conversation_continue_chance_label: Continue-conversation chance (0–1)
       conversation_continue_chance_help: >
         When an AI user replies and there are no unanswered threads, the chance it continues
@@ -79,14 +103,9 @@ ianm-ai-chatterbox:
         livelier, chattier behaviour where a topic-matched bot just replies. Unanswered
         threads and direct @-mentions always get a reply either way. Default on.
 
-      active_hours_heading: Active hours
-      active_hours_help: >
-        The AI users will only act between these times (server time). Set both to the same
-        value to allow activity around the clock.
       active_start_label: Start time
       active_end_label: End time
 
-      realism_heading: Realism
       simulate_typing_label: Simulate typing
       simulate_typing_help: >
         Before an AI user posts, briefly show the "is typing…" indicator (requires
@@ -97,5 +116,3 @@ ianm-ai-chatterbox:
       delay_help: >
         Each post is held for a random number of seconds in this range before being
         submitted, so activity looks human rather than instant.
-
-  forum:

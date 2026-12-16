@@ -11,6 +11,8 @@
 
 namespace IanM\AIChatterbox\Console;
 
+use Flarum\Ai\Exception\LimitReachedException;
+use IanM\AIChatterbox\AiClient;
 use IanM\AIChatterbox\BotUserManager;
 use IanM\AIChatterbox\Jobs\GenerateDiscussionJob;
 use IanM\AIChatterbox\Jobs\GenerateReplyJob;
@@ -23,8 +25,8 @@ use Illuminate\Contracts\Queue\Queue;
 /**
  * Runs every minute (see {@see TickSchedule}). Decides whether the AI users
  * should act this minute and, if so, enqueues one action job per "action" rolled
- * from the configured frequency. All OpenAI calls and writes happen in the jobs,
- * keeping the tick fast and each action independently retryable.
+ * from the configured frequency. The jobs write and post; only new personas are
+ * generated in the tick itself.
  */
 class TickCommand extends Command
 {
@@ -50,7 +52,8 @@ class TickCommand extends Command
         protected Settings $settings,
         protected BotUserManager $bots,
         protected Queue $queue,
-        protected NotificationResponder $responder
+        protected NotificationResponder $responder,
+        protected AiClient $client
     ) {
         parent::__construct();
     }
@@ -63,14 +66,23 @@ class TickCommand extends Command
             return Command::SUCCESS;
         }
 
-        // Backstop: the scheduler applies between(), but re-check at run time.
+        // Backstop: the scheduler checks this too, but the command can be run by hand.
         if (! $this->settings->withinActiveHours()) {
             $this->info('Outside the configured active hours — nothing to do.');
 
             return Command::SUCCESS;
         }
 
-        $this->bots->ensure();
+        // Before the notifications are read, so mentions wait for the limit to reset.
+        if ($this->client->writingPaused()) {
+            return $this->limitReached();
+        }
+
+        try {
+            $this->bots->ensure();
+        } catch (LimitReachedException) {
+            return $this->limitReached();
+        }
 
         // PRIMARY behaviour: respond to notifications first, uncapped by frequency.
         // The responder reads each bot's unread notifications, enqueues directed
@@ -103,6 +115,13 @@ class TickCommand extends Command
         } else {
             $this->info("Enqueued {$responses} notification response(s) and {$newContent} new action(s).");
         }
+
+        return Command::SUCCESS;
+    }
+
+    protected function limitReached(): int
+    {
+        $this->info('The writing feature has used up its token limit — nothing to do until it resets.');
 
         return Command::SUCCESS;
     }

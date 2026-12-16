@@ -30,6 +30,7 @@ class TickSchedule
     {
         $event->everyMinute()
             //->withoutOverlapping()
-            ->between($this->settings->activeStart(), $this->settings->activeEnd());
+            // Not between(): with the same start and end time it never runs.
+            ->when(fn () => $this->settings->withinActiveHours());
     }
 }

@@ -11,18 +11,21 @@
 
 namespace IanM\AIChatterbox\Jobs;
 
+use Flarum\Ai\Exception\LimitReachedException;
 use Flarum\Discussion\Discussion;
 use Flarum\Queue\AbstractJob;
 use Flarum\Settings\SettingsRepositoryInterface;
 use Flarum\Tags\Tag;
+use Flarum\User\User;
+use IanM\AIChatterbox\AiClient;
 use IanM\AIChatterbox\BotUserManager;
 use IanM\AIChatterbox\ContentWriter;
 use IanM\AIChatterbox\FeedReader;
-use IanM\AIChatterbox\OpenAIClient;
 use IanM\AIChatterbox\Settings;
 use IanM\AIChatterbox\TypingSimulator;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Contracts\Cache\Repository as Cache;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 
 /**
@@ -61,14 +64,14 @@ class GenerateDiscussionJob extends AbstractJob
     public function handle(
         Settings $settings,
         BotUserManager $bots,
-        OpenAIClient $client,
+        AiClient $client,
         ContentWriter $writer,
         SettingsRepositoryInterface $rawSettings,
         TypingSimulator $typing,
         FeedReader $feeds,
         Cache $cache
     ): void {
-        if (! $settings->isOperable()) {
+        if (! $settings->isOperable() || $client->writingPaused()) {
             return;
         }
 
@@ -95,11 +98,7 @@ class GenerateDiscussionJob extends AbstractJob
         // reaction to current events — not a news ticker. We only attempt news routing
         // on a news roll; otherwise we go straight to a persona-driven spontaneous
         // topic. The share is admin-tunable (news_share).
-        $wantNews = $this->rollNews($settings->newsShare());
-
-        // Recent titles steer both routing (toward under-represented sections) and
-        // the later duplicate check.
-        $recentForRouting = $this->recentTitles();
+        $wantNews = $client->canDecide() && $this->rollNews($settings->newsShare());
 
         if ($wantNews) {
             // Route topic-first and let the MODEL decide the fit: keyword scoring only
@@ -110,7 +109,7 @@ class GenerateDiscussionJob extends AbstractJob
             $candidates = $feeds->shortlistItems($this->tagText($primary));
 
             if (! empty($candidates)) {
-                $routed = $client->classifyItemToTag($candidates, $this->tagDescriptors($primary), $recentForRouting);
+                $routed = $client->classifyItemToTag($candidates, $this->tagDescriptors($primary), $this->shareableTitles($actor));
 
                 if ($routed !== null) {
                     $contextTag = $primary->firstWhere('id', $routed['tagId']);
@@ -155,13 +154,11 @@ class GenerateDiscussionJob extends AbstractJob
             // The authoring bot's persona, so the thread is written in its own voice.
             $persona = $bots->personaFor($actor);
 
-            // Recent titles steer the model away from repeats (read inside the lock,
-            // so it includes a sibling job's just-created thread). If the routed news
-            // item duplicates a recent thread's subject, drop it and let the model
-            // invent something fresh rather than re-cover the same story.
-            $avoidTitles = $this->recentTitles();
+            // Read inside the lock, so they include a sibling job's just-created thread.
+            $recentTitles = $this->recentTitles();
+            $avoidTitles = $this->shareableTitles($actor, $contextTag);
 
-            if ($newsItem !== null && $this->duplicatesRecent($newsItem['title'], $avoidTitles)) {
+            if ($newsItem !== null && $this->duplicatesRecent($newsItem['title'], $recentTitles)) {
                 $newsItem = null;
             }
 
@@ -173,10 +170,14 @@ class GenerateDiscussionJob extends AbstractJob
                 $persona
             );
 
+            if ($generated === null) {
+                return;
+            }
+
             // If the generated title is too close to a recent one, regenerate once
             // more without a news seed before giving up — repeats are the main
             // complaint, so we'd rather skip than post a near-duplicate.
-            if ($this->duplicatesRecent($generated['title'], $avoidTitles)) {
+            if ($this->duplicatesRecent($generated['title'], $recentTitles)) {
                 $generated = $client->generateDiscussion(
                     $contextTag->name,
                     (string) $contextTag->description,
@@ -185,8 +186,7 @@ class GenerateDiscussionJob extends AbstractJob
                     $persona
                 );
 
-                if ($this->duplicatesRecent($generated['title'], $avoidTitles)) {
-                    // Still a near-duplicate — skip rather than add yet another repeat.
+                if ($generated === null || $this->duplicatesRecent($generated['title'], $recentTitles)) {
                     return;
                 }
             }
@@ -200,6 +200,8 @@ class GenerateDiscussionJob extends AbstractJob
                 $actor,
                 fn () => $writer->createDiscussion($actor, $generated['title'], $generated['body'], $tagIds)
             );
+        } catch (LimitReachedException) {
+            return;
         } finally {
             $lock->release();
         }
@@ -325,14 +327,62 @@ class GenerateDiscussionJob extends AbstractJob
     }
 
     /**
-     * The most recent discussion titles, for steering the model away from repeats.
+     * The most recent discussion titles, for the local duplicate check only: some
+     * may be private, so see shareableTitles() for what the model is given.
      *
      * @return string[]
      */
     protected function recentTitles(): array
     {
-        return Discussion::query()
+        return $this->titles(Discussion::query()->whereNull('hidden_at'));
+    }
+
+    /**
+     * Recent titles the model may be given, and so might repeat in what it writes:
+     * only those that everyone who can read the new discussion can see.
+     *
+     * @param Tag|null $tag The tag it's written for, or null when that isn't decided yet.
+     *
+     * @return string[]
+     */
+    protected function shareableTitles(User $actor, ?Tag $tag = null): array
+    {
+        $query = Discussion::query()
+            ->whereVisibleTo($actor)
+            ->where('is_private', false)
             ->whereNull('hidden_at')
+            ->where('comment_count', '>', 0);
+
+        $tagged = fn ($query) => $query->selectRaw('1')
+            ->from('discussion_tag')
+            ->join('tags', 'tags.id', '=', 'discussion_tag.tag_id')
+            ->leftJoin('tags as parents', 'parents.id', '=', 'tags.parent_id')
+            ->whereColumn('discussion_tag.discussion_id', 'discussions.id');
+
+        if ($tag?->is_restricted) {
+            // A group can be given this tag without the rest of the forum.
+            // whereIn rather than whereExists, which can scan every discussion for a small tag.
+            $query
+                ->whereIn('discussions.id', fn ($query) => $query->select('discussion_id')->from('discussion_tag')->where('tag_id', $tag->id))
+                ->whereNotExists(fn ($query) => $tagged($query)->where('tags.id', '!=', $tag->id));
+        } else {
+            // Seeing a tag takes permission for its parent too.
+            $query->whereNotExists(fn ($query) => $tagged($query)->where(
+                fn ($query) => $query->where('tags.is_restricted', true)->orWhere('parents.is_restricted', true)
+            ));
+        }
+
+        return $this->titles($query);
+    }
+
+    /**
+     * @param Builder<Discussion> $query
+     *
+     * @return string[]
+     */
+    private function titles(Builder $query): array
+    {
+        return $query
             ->latest('created_at')
             ->limit(self::AVOID_RECENT_TITLES)
             ->pluck('title')

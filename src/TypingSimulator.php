@@ -39,7 +39,9 @@ use Throwable;
  * isAuthorizedClientEvent guard in the realtime server) — a server-side HTTP
  * trigger is ignored. So this connects to the realtime server as a real client
  * (the bot), subscribes to the discussion's private channel with a signed auth
- * token, and emits `client-typing` exactly as a browser would. The server's own
+ * token, and emits `client-typing` exactly as a browser would. Like a browser it
+ * also subscribes to the bot's own user channel: that is where realtime takes the
+ * typist's name from, and without it the bot is shown as anonymous. The server's own
  * relay logic then lights both the in-discussion indicator and the index dot.
  *
  * If flarum/realtime isn't installed/enabled, there's no connection to make and
@@ -72,13 +74,10 @@ class TypingSimulator
     public function replyWithTyping(int $discussionId, User $bot, callable $submit): mixed
     {
         $this->typeThenSubmit(
+            bot: $bot,
             channel: "private-typing=$discussionId",
             event: 'client-typing',
-            data: fn () => [
-                'displayName' => $this->displayName($bot),
-                'discloseOnline' => $this->disclosesOnline($bot),
-                'time' => $this->nowMs(),
-            ]
+            data: fn () => ['time' => $this->nowMs()]
         );
 
         return $submit();
@@ -97,7 +96,8 @@ class TypingSimulator
     public function newDiscussionWithTyping(array $tagIds, User $bot, callable $submit): mixed
     {
         $this->typeThenSubmit(
-            channel: 'private-user='.$bot->id,
+            bot: $bot,
+            channel: $this->userChannel($bot),
             event: 'client-index-typing-tags',
             data: fn () => ['tags' => array_values($tagIds)]
         );
@@ -113,7 +113,7 @@ class TypingSimulator
      *
      * @param callable():array<string, mixed> $data
      */
-    protected function typeThenSubmit(string $channel, string $event, callable $data): void
+    protected function typeThenSubmit(User $bot, string $channel, string $event, callable $data): void
     {
         $seconds = $this->randomDelay();
 
@@ -130,7 +130,7 @@ class TypingSimulator
         }
 
         try {
-            $this->driveTyping($rt, $channel, $event, $data, $seconds);
+            $this->driveTyping($rt, $bot, $channel, $event, $data, $seconds);
         } catch (Throwable $e) {
             // Connection problem — never let typing affect the post. Ensure the
             // full delay still elapses so timing is unchanged.
@@ -140,7 +140,7 @@ class TypingSimulator
 
     /**
      * Open a websocket connection to the realtime server as the bot, subscribe to
-     * the (private) channel, and emit $event every REFRESH_SECONDS for $seconds.
+     * its user channel and the (private) $channel, and emit $event every REFRESH_SECONDS for $seconds.
      * Runs its own React loop and returns after roughly $seconds.
      *
      * Built directly on ratchet/rfc6455 + react/socket (both pulled in by
@@ -149,7 +149,7 @@ class TypingSimulator
      *
      * @param callable():array<string, mixed> $data
      */
-    protected function driveTyping(RealtimeSettings $rt, string $channel, string $event, callable $data, int $seconds): void
+    protected function driveTyping(RealtimeSettings $rt, User $bot, string $channel, string $event, callable $data, int $seconds): void
     {
         $loop = Loop::get();
         $connector = new Connector(['timeout' => self::CONNECT_TIMEOUT], $loop);
@@ -167,6 +167,9 @@ class TypingSimulator
         // connection is rejected with "origin not allowed").
         $request = $request->withHeader('Origin', (string) $this->container->make(Config::class)->url());
 
+        // The user channel first, so the server knows who is typing by the time they do.
+        $channels = array_unique([$this->userChannel($bot), $channel]);
+
         $done = false;
         $finish = function () use (&$done, $loop) {
             if (! $done) {
@@ -182,6 +185,7 @@ class TypingSimulator
             $loop,
             $request,
             $negotiator,
+            $channels,
             $channel,
             $event,
             $data,
@@ -195,7 +199,7 @@ class TypingSimulator
             // Build the frame reader once the handshake is done.
             $messageBuffer = new MessageBuffer(
                 new CloseFrameChecker(),
-                function (Message $message) use ($conn, $channel, $event, $data, $loop, $seconds, $rt) {
+                function (Message $message) use ($conn, $channels, $channel, $event, $data, $loop, $seconds, $rt) {
                     $payload = json_decode($message->getPayload());
                     $name = $payload->event ?? null;
 
@@ -206,12 +210,13 @@ class TypingSimulator
                             return;
                         }
 
-                        // Subscribe to the private channel with a signed auth token.
-                        $auth = $rt->appKey.':'.hash_hmac('sha256', "{$socketId}:{$channel}", $rt->appSecret);
-                        $this->sendFrame($conn, json_encode([
-                            'event' => 'pusher:subscribe',
-                            'data' => ['channel' => $channel, 'auth' => $auth],
-                        ]));
+                        foreach ($channels as $name) {
+                            $auth = $rt->appKey.':'.hash_hmac('sha256', "{$socketId}:{$name}", $rt->appSecret);
+                            $this->sendFrame($conn, json_encode([
+                                'event' => 'pusher:subscribe',
+                                'data' => ['channel' => $name, 'auth' => $auth],
+                            ]));
+                        }
 
                         return;
                     }
@@ -219,7 +224,7 @@ class TypingSimulator
                     // Only start emitting once the subscription is confirmed — the
                     // server drops client events on channels the connection isn't yet
                     // registered as subscribed to (isAuthorizedClientEvent).
-                    if ($name !== 'pusher_internal:subscription_succeeded') {
+                    if ($name !== 'pusher_internal:subscription_succeeded' || ($payload->channel ?? null) !== $channel) {
                         return;
                     }
 
@@ -326,14 +331,9 @@ class TypingSimulator
         }
     }
 
-    protected function displayName(User $bot): string
+    protected function userChannel(User $bot): string
     {
-        return $this->disclosesOnline($bot) ? (string) $bot->display_name : '[anonymous]';
-    }
-
-    protected function disclosesOnline(User $bot): bool
-    {
-        return (bool) $bot->getPreference('discloseOnline', true);
+        return 'private-user='.$bot->id;
     }
 
     protected function nowMs(): int

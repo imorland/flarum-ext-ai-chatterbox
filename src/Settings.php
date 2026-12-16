@@ -12,12 +12,13 @@
 namespace IanM\AIChatterbox;
 
 use Carbon\Carbon;
+use Flarum\Ai\Ai;
 use Flarum\Settings\SettingsRepositoryInterface;
 
 /**
  * Typed accessor over the extension's settings. Centralises key names and the
- * parsing of the few non-scalar settings (the API key, the enabled-tag list and
- * the active-hours window) so the command and jobs stay readable.
+ * parsing of the few non-scalar settings (the enabled-tag list and the
+ * active-hours window) so the command and jobs stay readable.
  */
 class Settings
 {
@@ -53,23 +54,15 @@ class Settings
         ."https://www.tagesschau.de/index~rss2.xml\n"
         .'https://www.srf.ch/news/bnf/rss/1646';
 
-    public function __construct(protected SettingsRepositoryInterface $settings)
-    {
+    public function __construct(
+        protected SettingsRepositoryInterface $settings,
+        protected Ai $ai
+    ) {
     }
 
     public function enabled(): bool
     {
         return (bool) $this->settings->get('ianm-ai-chatterbox.enabled');
-    }
-
-    public function apiKey(): string
-    {
-        return (string) $this->settings->get('ianm-ai-chatterbox.api_key');
-    }
-
-    public function model(): string
-    {
-        return (string) $this->settings->get('ianm-ai-chatterbox.model') ?: 'gpt-4o-mini';
     }
 
     public function prompt(): string
@@ -286,9 +279,6 @@ class Settings
 
     /**
      * Is the current server time within the configured active-hours window?
-     *
-     * The Laravel scheduler's between() is applied once when the schedule is
-     * collected, so the command re-checks at run time as a backstop.
      */
     public function withinActiveHours(?Carbon $now = null): bool
     {
@@ -314,14 +304,14 @@ class Settings
     }
 
     /**
-     * The extension is only operable once it has an API key, at least one bot
-     * user, and at least one enabled tag to act within.
+     * Whether everything the AI users need is set up. Their token limits are separate:
+     * see AiClient::writingPaused().
      */
     public function isOperable(): bool
     {
         return $this->enabled()
-            && $this->apiKey() !== ''
             && $this->userCount() > 0
-            && count($this->enabledTags()) > 0;
+            && count($this->enabledTags()) > 0
+            && $this->ai->feature(AiClient::WRITING)->asSystem()->available();
     }
 }

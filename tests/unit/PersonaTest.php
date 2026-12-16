@@ -11,8 +11,12 @@
 
 namespace IanM\AIChatterbox\Tests\unit;
 
-use IanM\AIChatterbox\OpenAIClient;
+use Flarum\Ai\Ai;
+use IanM\AIChatterbox\AiClient;
 use IanM\AIChatterbox\Settings;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
+use Laravel\Ai\Contracts\Agent;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -23,21 +27,30 @@ use ReflectionMethod;
  */
 class PersonaTest extends TestCase
 {
-    protected function clientReturning(string $response): OpenAIClient
+    /**
+     * @param string|array<string, mixed> $canned Text for what's written, an array for a structured answer.
+     */
+    protected function clientReturning(string|array $canned): AiClient
     {
+        $ai = $this->createStub(Ai::class);
         $settings = new Settings(new ArrayRepository([
             'ianm-ai-chatterbox.prompt' => 'You are a forum member.',
-        ]));
+        ]), $ai);
 
-        return new class($settings, $response) extends OpenAIClient {
-            public function __construct(Settings $settings, private string $canned)
+        return new class($settings, $ai, $canned) extends AiClient {
+            public function __construct(Settings $settings, Ai $ai, private string|array $canned)
             {
-                parent::__construct($settings);
+                parent::__construct($settings, $ai, new Repository(new ArrayStore()), new ArrayRepository());
             }
 
-            protected function complete(string $system, string $user): string
+            protected function write(string $instructions, string $prompt): string
             {
-                return $this->canned;
+                return (string) $this->canned;
+            }
+
+            protected function ask(string $feature, Agent $agent, string $prompt): array
+            {
+                return (array) $this->canned;
             }
         };
     }
@@ -45,7 +58,7 @@ class PersonaTest extends TestCase
     public function test_parses_a_full_persona(): void
     {
         $client = $this->clientReturning(
-            '{"display_name":"coffee_nerd_82","bio":"Barista by day.","tone":"warm","interests":"espresso, latte art","quirks":"loves puns"}'
+            ['display_name' => 'coffee_nerd_82', 'bio' => 'Barista by day.', 'tone' => 'warm', 'interests' => 'espresso, latte art', 'quirks' => 'loves puns']
         );
 
         $persona = $client->generatePersona(['Coffee corner — talk coffee']);
@@ -57,9 +70,9 @@ class PersonaTest extends TestCase
         $this->assertSame('loves puns', $persona['quirks']);
     }
 
-    public function test_missing_keys_default_to_empty_strings(): void
+    public function test_missing_or_malformed_keys_default_to_empty_strings(): void
     {
-        $client = $this->clientReturning('{"display_name":"solo"}');
+        $client = $this->clientReturning(['display_name' => 'solo', 'bio' => ['not', 'text']]);
 
         $persona = $client->generatePersona();
 
@@ -68,9 +81,9 @@ class PersonaTest extends TestCase
         $this->assertSame('', $persona['tone']);
     }
 
-    public function test_unparseable_persona_yields_all_empty(): void
+    public function test_unusable_persona_yields_all_empty(): void
     {
-        $persona = $this->clientReturning('no json here')->generatePersona();
+        $persona = $this->clientReturning([])->generatePersona();
 
         $this->assertSame(
             ['display_name' => '', 'bio' => '', 'tone' => '', 'interests' => '', 'quirks' => ''],
@@ -84,7 +97,7 @@ class PersonaTest extends TestCase
     protected function fragment(?array $persona): string
     {
         $client = $this->clientReturning('');
-        $method = new ReflectionMethod(OpenAIClient::class, 'personaSystemFragment');
+        $method = new ReflectionMethod(AiClient::class, 'personaSystemFragment');
 
         return $method->invoke($client, $persona);
     }
@@ -118,7 +131,7 @@ class PersonaTest extends TestCase
     protected function variety(string $kind): string
     {
         $client = $this->clientReturning('');
-        $method = new ReflectionMethod(OpenAIClient::class, 'varietyDirective');
+        $method = new ReflectionMethod(AiClient::class, 'varietyDirective');
 
         return $method->invoke($client, $kind);
     }
@@ -143,7 +156,7 @@ class PersonaTest extends TestCase
     public function test_spontaneous_kind_returns_a_non_empty_varied_value(): void
     {
         $client = $this->clientReturning('');
-        $method = new ReflectionMethod(OpenAIClient::class, 'spontaneousKind');
+        $method = new ReflectionMethod(AiClient::class, 'spontaneousKind');
 
         $seen = [];
         for ($i = 0; $i < 40; $i++) {
@@ -172,9 +185,7 @@ class PersonaTest extends TestCase
         $personas = [5 => 'football, sport', 9 => 'baking, gardening', 3 => 'politics'];
 
         // Best-first, validated, order preserved.
-        $this->assertSame([5, 3], $this->clientReturning('{"memberIds":[5,3]}')->choosePersonasForTopic('World Cup', '', $personas));
-        // Tolerates prose around the JSON.
-        $this->assertSame([9], $this->clientReturning('sure: {"memberIds":[9]}')->choosePersonasForTopic('Sourdough', '', $personas));
+        $this->assertSame([5, 3], $this->clientReturning(['memberIds' => [5, 3]])->choosePersonasForTopic('World Cup', '', $personas));
     }
 
     public function test_choose_personas_drops_hallucinated_ids_and_dedupes(): void
@@ -182,41 +193,18 @@ class PersonaTest extends TestCase
         $personas = [5 => 'football', 9 => 'baking'];
 
         // 999 isn't offered → dropped; duplicate 5 → deduped.
-        $this->assertSame([5, 9], $this->clientReturning('{"memberIds":[5,999,5,9]}')->choosePersonasForTopic('x', '', $personas));
-        $this->assertSame([], $this->clientReturning('no idea')->choosePersonasForTopic('x', '', $personas));
-        $this->assertSame([], $this->clientReturning('{"memberIds":[5]}')->choosePersonasForTopic('x', '', []));
+        $this->assertSame([5, 9], $this->clientReturning(['memberIds' => [5, 999, 5, 9]])->choosePersonasForTopic('x', '', $personas));
+        $this->assertSame([], $this->clientReturning([])->choosePersonasForTopic('x', '', $personas));
+        $this->assertSame([], $this->clientReturning(['memberIds' => [5]])->choosePersonasForTopic('x', '', []));
     }
 
     public function test_single_persona_wrapper_returns_top_or_null(): void
     {
         $personas = [5 => 'football, sport', 9 => 'baking, gardening'];
 
-        $this->assertSame(5, $this->clientReturning('{"memberIds":[5,9]}')->choosePersonaForTopic('World Cup', '', $personas));
-        $this->assertNull($this->clientReturning('{"memberIds":[]}')->choosePersonaForTopic('x', '', $personas));
-        $this->assertNull($this->clientReturning('garbage')->choosePersonaForTopic('x', '', $personas));
-    }
-
-    #[DataProvider('shouldReplyCases')]
-    public function test_should_reply_parses_decision_and_defaults_to_false(string $modelOutput, bool $expected): void
-    {
-        $decision = $this->clientReturning($modelOutput)->shouldReply('A thread', 'context');
-
-        $this->assertSame($expected, $decision);
-    }
-
-    /**
-     * @return array<string, array{0: string, 1: bool}>
-     */
-    public static function shouldReplyCases(): array
-    {
-        return [
-            'explicit yes' => ['{"reply": true}', true],
-            'explicit no' => ['{"reply": false}', false],
-            'yes with prose around it' => ['Sure: {"reply": true}', true],
-            'unparseable defaults to no' => ['maybe?', false],
-            'missing key defaults to no' => ['{"foo": 1}', false],
-            'string true is not boolean true' => ['{"reply": "true"}', false],
-        ];
+        $this->assertSame(5, $this->clientReturning(['memberIds' => [5, 9]])->choosePersonaForTopic('World Cup', '', $personas));
+        $this->assertNull($this->clientReturning(['memberIds' => []])->choosePersonaForTopic('x', '', $personas));
+        $this->assertNull($this->clientReturning(['memberIds' => 'five'])->choosePersonaForTopic('x', '', $personas));
     }
 
     /**
