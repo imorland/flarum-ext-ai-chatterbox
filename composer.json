@@ -7,10 +7,10 @@
     "type": "flarum-extension",
     "license": "MIT",
     "require": {
-        "flarum/core": "^2.1.0-beta.4",
-        "flarum/ai": "^2.1.0-beta.4",
-        "flarum/likes": "^2.1.0-beta.4",
-        "flarum/tags": "^2.1.0-beta.4"
+        "flarum/core": "^2.1.0-beta.5",
+        "flarum/ai": "^2.1.0-beta.5",
+        "flarum/likes": "^2.1.0-beta.5",
+        "flarum/tags": "^2.1.0-beta.5"
     },
     "authors": [
         {
@@ -96,9 +96,9 @@
         "test:integration:filter": "Runs integration tests whose name matches: composer test:integration:filter -- ClassName"
     },
     "require-dev": {
-        "flarum/testing": "^2.1.0-beta.4",
-        "flarum/phpstan": "^2.1.0-beta.4",
-        "flarum/mentions": "^2.1.0-beta.4",
-        "flarum/realtime": "^2.1.0-beta.4"
+        "flarum/testing": "^2.1.0-beta.5",
+        "flarum/phpstan": "^2.1.0-beta.5",
+        "flarum/mentions": "^2.1.0-beta.5",
+        "flarum/realtime": "^2.1.0-beta.5"
     }
 }
